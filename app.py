@@ -3,9 +3,11 @@ from flask_socketio import SocketIO, emit
 import requests
 import random
 import os
+import secrets
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = "riddlesecret"
+# Set SECRET_KEY in production. The random fallback signs everyone out on restart.
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 socketio = SocketIO(app)
 
 leaderboard = {}
@@ -93,7 +95,7 @@ def fetch_api_riddle():
     try:
         response = requests.get("https://riddles-api.vercel.app/random", timeout=5)
         data = response.json()
-        return {"q": data["riddle"], "a": data["answer"].lower(), "answered": None}
+        return {"q": data["riddle"], "a": data["answer"].strip().lower(), "answered": None}
     except Exception as e:
         print(f"API error: {e}")
         return {"q": "What’s always running but never moves?", "a": "clock", "answered": None}
@@ -110,20 +112,24 @@ def generate_hint(answer):
     }
     return hints.get(answer, "Think carefully about the riddle…")
 
-@app.route("/")
-def index():
+def ensure_player():
     session.setdefault("points", 0)
     session.setdefault("streak", 0)
     session.setdefault("username", f"Anon{random.randint(1000, 9999)}")
     session.modified = True
+
+def send_score():
+    emit("score", {"points": session["points"], "streak": session["streak"]}, to=request.sid)
+
+@app.route("/")
+def index():
+    ensure_player()
     visitors.add(request.remote_addr)
     if session["username"] not in leaderboard:
         leaderboard[session["username"]] = session["points"]
     return render_template("index.html", points=session["points"], streak=session["streak"],
                          username=session["username"], leaderboard=leaderboard, visitor_count=len(visitors),
-                         github="https://github.com/yourusername",  # Replace
-                         instagram="https://instagram.com/yourusername",  # Replace
-                         x="https://x.com/yourusername")  # Replace
+                         github="https://github.com/spade-codee")
 
 @socketio.on("connect")
 def handle_connect():
@@ -131,25 +137,32 @@ def handle_connect():
 
 @socketio.on("message")
 def handle_message(data):
-    global leaderboard
-    msg = data.strip().lower()
+    if not isinstance(data, str):
+        return
+    ensure_player()
+    text = data.strip()
+    msg = text.lower()
 
     if msg.startswith("setname "):
         old_name = session["username"]
-        new_name = msg.replace("setname ", "").strip()
-        if new_name:
-            session["username"] = new_name[:15]
-            leaderboard[session["username"]] = leaderboard.pop(old_name, 0)
+        new_name = text[len("setname "):].strip()[:15].strip()
+        if new_name and new_name != old_name:
+            # Taking a name in use would overwrite that player's score.
+            if any(new_name.lower() == name.lower() for name in leaderboard if name != old_name):
+                emit("message", f"Riddle Bot: {new_name} is taken, pick another name!", to=request.sid)
+                return
+            session["username"] = new_name
+            leaderboard[new_name] = leaderboard.pop(old_name, session["points"])
             session.modified = True
-            emit("message", f"Riddle Bot: {old_name} is now {session['username']}!", broadcast=True)
+            emit("username", new_name, to=request.sid)
             emit("global_message", f"{old_name} is now {session['username']}!", broadcast=True)
             emit("leaderboard", leaderboard, broadcast=True)
         return
 
     # Handle /chat and common typos
-    if msg.startswith("/chat ") or msg in ["/chat", "/cht", "/cht "]:
+    if msg.startswith("/chat ") or msg in ["/chat", "/cht"]:
         if msg.startswith("/chat "):
-            chat_msg = msg.replace("/chat ", "").strip()
+            chat_msg = text[len("/chat "):].strip()
             if chat_msg:
                 emit("global_message", f"{session['username']}: {chat_msg}", broadcast=True)
                 return
@@ -186,6 +199,7 @@ def handle_message(data):
                 emit("streak", session["streak"], to=request.sid)
             emit("leaderboard", leaderboard, broadcast=True)
             session["current_riddle"] = None
+            send_score()
         else:
             session["points"] = max(0, session["points"] - 1)
             leaderboard[session["username"]] = session["points"]
@@ -193,15 +207,16 @@ def handle_message(data):
             if session["streak"] > 1:
                 emit("message", f"Riddle Bot: {random.choice(break_quips)} You guessed '{msg}'. "
                                 f"Streak lost! Points: {session['points']}", to=request.sid)
-                session["streak"] = 0
             else:
                 emit("message", f"Riddle Bot: {random.choice(wrong_quips)} Hint: It’s not ‘{msg}’, ya joker! "
                                 f"Points: {session['points']} Type /riddle for the next one.", to=request.sid)
+            session["streak"] = 0
+            send_score()
             emit("joker", True, to=request.sid)
             emit("leaderboard", leaderboard, broadcast=True)
             session["current_riddle"]["answered"] = False
     else:
-        emit("message", f"{session['username']}: {msg}", to=request.sid)
+        emit("message", f"{session['username']}: {text}", to=request.sid)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
